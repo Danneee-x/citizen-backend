@@ -276,7 +276,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $dupCheckStmt = $pdo->prepare("SELECT verification_id, verification_status, id_front_photo_url, selfie_photo_url, photo_1x1_url, signature_photo_url 
             FROM citizen_verifications 
             WHERE citizen_user_id = ? {$activeFilter}
-            ORDER BY verification_id DESC LIMIT 1");
+              AND verification_status IN ('Pending', 'Under_Review', 'Approved', 'Returned_For_Correction')
+            ORDER BY FIELD(verification_status, 'Approved', 'Pending', 'Under_Review', 'Returned_For_Correction'), verification_id DESC LIMIT 1");
         $dupCheckStmt->execute([$citizenUserId]);
         $existingRecord = $dupCheckStmt->fetch(PDO::FETCH_ASSOC);
 
