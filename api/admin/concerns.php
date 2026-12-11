@@ -24,6 +24,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     exit;
 }
 
+require_once __DIR__ . '/../../includes/departments_config.php';
+
 // 2. Load .env if available
 $envPath = __DIR__ . '/../../.env';
 if (file_exists($envPath)) {
@@ -118,22 +120,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         $conn = getDbConnection();
         $pdo = $conn['pdo'];
 
-        // Aggregate KPIs
-        $totalStmt = $pdo->query("SELECT COUNT(*) FROM `citizen_concerns`");
-        $totalTickets = (int)$totalStmt->fetchColumn();
-
-        $newStmt = $pdo->query("SELECT COUNT(*) FROM `citizen_concerns` WHERE `status` IN ('New', 'Under Review')");
-        $newUnrouted = (int)$newStmt->fetchColumn();
-
-        $urgentStmt = $pdo->query("SELECT COUNT(*) FROM `citizen_concerns` WHERE `priority` IN ('Urgent', 'High')");
-        $urgentCount = (int)$urgentStmt->fetchColumn();
-
-        $anonStmt = $pdo->query("SELECT COUNT(*) FROM `citizen_concerns` WHERE `is_anonymous` = 1");
-        $anonCount = (int)$anonStmt->fetchColumn();
-
         // Filters
         $where = [];
         $params = [];
+        $matchedDept = null;
 
         if (!empty($_GET['status'])) {
             $where[] = "`status` = :status";
@@ -151,6 +141,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $where[] = "`barangay` LIKE :barangay";
             $params[':barangay'] = '%' . $_GET['barangay'] . '%';
         }
+        if (!empty($_GET['department'])) {
+            $deptRaw = trim($_GET['department']);
+            $matchedDept = findCiventralDepartment($deptRaw);
+            if ($matchedDept) {
+                $where[] = buildDepartmentWhereClause($matchedDept, $params);
+            } else {
+                $where[] = "`assigned_department` LIKE :dept_raw";
+                $params[':dept_raw'] = '%' . $deptRaw . '%';
+            }
+        }
         if (!empty($_GET['search'])) {
             $s = '%' . trim($_GET['search']) . '%';
             $where[] = "(`ticket_number` LIKE :s1 OR `title` LIKE :s2 OR `description` LIKE :s3 OR `location` LIKE :s4 OR `citizen_name` LIKE :s5)";
@@ -161,11 +161,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             $params[':s5'] = $s;
         }
 
-        $sql = "SELECT * FROM `citizen_concerns`";
-        if (!empty($where)) {
-            $sql .= " WHERE " . implode(" AND ", $where);
-        }
-        $sql .= " ORDER BY `concern_id` DESC";
+        // Shared WHERE SQL so rows and KPIs stay strictly scoped to active filters
+        $whereSql = !empty($where) ? (" WHERE " . implode(" AND ", $where)) : "";
+
+        // Aggregate KPIs scoped strictly to active filter (e.g. specific department microservice queue)
+        $kpiSql = "SELECT COUNT(*) AS total_tickets, " .
+                  "COALESCE(SUM(CASE WHEN `status` IN ('New', 'Under Review') THEN 1 ELSE 0 END), 0) AS new_unrouted, " .
+                  "COALESCE(SUM(CASE WHEN `priority` IN ('Urgent', 'High') THEN 1 ELSE 0 END), 0) AS urgent_tickets, " .
+                  "COALESCE(SUM(CASE WHEN `is_anonymous` = 1 THEN 1 ELSE 0 END), 0) AS anonymous_count " .
+                  "FROM `citizen_concerns`{$whereSql}";
+        $kpiStmt = $pdo->prepare($kpiSql);
+        $kpiStmt->execute($params);
+        $kpiRow = $kpiStmt->fetch();
+
+        $totalTickets = (int)($kpiRow['total_tickets'] ?? 0);
+        $newUnrouted = (int)($kpiRow['new_unrouted'] ?? 0);
+        $urgentCount = (int)($kpiRow['urgent_tickets'] ?? 0);
+        $anonCount = (int)($kpiRow['anonymous_count'] ?? 0);
+
+        $sql = "SELECT * FROM `citizen_concerns`{$whereSql} ORDER BY `concern_id` DESC";
 
         $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 100;
         $offset = isset($_GET['offset']) ? (int)$_GET['offset'] : 0;
@@ -177,6 +191,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 
         echo json_encode([
             'status' => 'success',
+            'department' => $matchedDept ? [
+                'code' => $matchedDept['code'],
+                'name' => $matchedDept['name'],
+                'short' => $matchedDept['short'],
+            ] : null,
             'kpis' => [
                 'total_tickets' => $totalTickets,
                 'new_unrouted' => $newUnrouted,
